@@ -4,9 +4,13 @@ import { Layer } from '../types';
 import BeforeAfterSlider from '../components/BeforeAfterSlider';
 import L from 'leaflet';
 import 'leaflet.heat';
-import { STREET_VIEW_LOCATIONS, getStreetViewLocationsByLayers, StreetViewLocation } from '../public/data/streetViewLocations';
+import type { StreetViewLocation } from '../public/data/streetViewLocations';
 import { fetchDelhiAQIStations, getAQIColor, getAQILevel, Station } from '../services/xmlAqiService';
 import { analyzeRegionForGreenCorridor } from '../services/geminiService';
+import { analyzeRegionData } from '../services/geminiService';
+import { suggestCityGreenCorridors } from '../services/geminiService';
+import { getPopulationOverview, getPopulationWardMapData } from '../services/geminiService';
+import type { PopulationOverview, PopulationWardMapFeature, RegionPolygon } from '../services/geminiService';
 
 // Mock Data
 const MOCK_LOCATIONS = {
@@ -39,9 +43,10 @@ const MOCK_LOCATIONS = {
 const layersData: Layer[] = [
   { id: 'ev', name: 'EV Count', icon: 'ev_station', active: false, colorClass: 'text-blue-600', bgClass: 'bg-blue-100' },
   { id: 'tree', name: 'Tree Cover', icon: 'forest', active: true, colorClass: 'text-green-600', bgClass: 'bg-green-100' },
-  { id: 'solar', name: 'Solar Potential', icon: 'wb_sunny', active: false, colorClass: 'text-yellow-600', bgClass: 'bg-yellow-100' },
+  { id: 'solar', name: 'Solar Panels', icon: 'wb_sunny', active: false, colorClass: 'text-yellow-600', bgClass: 'bg-yellow-100' },
   { id: 'hotspot', name: 'Hotspot Layer', icon: 'device_thermostat', active: true, colorClass: 'text-red-600', bgClass: 'bg-red-100' },
   { id: 'aqi', name: 'Air Quality Index', icon: 'air', active: false, colorClass: 'text-orange-600', bgClass: 'bg-orange-100' },
+  { id: 'population', name: 'Population (2022)', icon: 'groups', active: false, colorClass: 'text-pink-600', bgClass: 'bg-pink-100' },
   { id: 'corridor', name: 'Green Corridors', icon: 'alt_route', active: true, colorClass: 'text-white', bgClass: 'bg-primary', isAi: true },
   { id: 'shade', name: 'Shade Coverage', icon: 'beach_access', active: false, colorClass: 'text-purple-600', bgClass: 'bg-purple-100' },
 ];
@@ -55,16 +60,295 @@ const MapExplorer: React.FC = () => {
   const [isAnalysisMode, setIsAnalysisMode] = useState(false);
   const [regionAnalysis, setRegionAnalysis] = useState<any>(null);
   const [isAnalyzing, setIsAnalyzing] = useState(false);
+  const [drawnRegionPoints, setDrawnRegionPoints] = useState<RegionPolygon>([]);
+  const [populationOverview, setPopulationOverview] = useState<PopulationOverview | null>(null);
+  const [isPopulationLoading, setIsPopulationLoading] = useState(false);
+  const [isGeneratingCityCorridors, setIsGeneratingCityCorridors] = useState(false);
+  const [cityCorridorSummary, setCityCorridorSummary] = useState<string>('');
+  const [cityCorridorCount, setCityCorridorCount] = useState(0);
 
   const mapContainerRef = useRef<HTMLDivElement>(null);
   const mapInstanceRef = useRef<L.Map | null>(null);
   const layerGroupsRef = useRef<{ [key: string]: L.LayerGroup }>({});
   const analysisLayerRef = useRef<L.LayerGroup | null>(null);
-  const streetViewLayerRef = useRef<L.LayerGroup | null>(null);
   const heatMapLayerRef = useRef<any>(null);
+  const populationHeatLayerRef = useRef<any>(null);
+
+  const getPopulationDensityColor = (normalized: number): string => {
+    if (normalized > 0.85) return '#7e1d47';
+    if (normalized > 0.65) return '#be185d';
+    if (normalized > 0.45) return '#db2777';
+    if (normalized > 0.25) return '#ec4899';
+    if (normalized > 0.1) return '#f472b6';
+    return '#fbcfe8';
+  };
+
+  const drawManualRegion = (points: RegionPolygon, enableVertexEditing = false) => {
+    if (!analysisLayerRef.current) return;
+
+    analysisLayerRef.current.clearLayers();
+
+    if (!points.length) return;
+
+    if (points.length >= 3) {
+      L.polygon(points as any, {
+        color: '#2563eb',
+        weight: 2,
+        fillColor: '#3b82f6',
+        fillOpacity: 0.15,
+        dashArray: '6, 6'
+      }).addTo(analysisLayerRef.current);
+    } else {
+      L.polyline(points as any, {
+        color: '#2563eb',
+        weight: 3,
+        opacity: 0.8,
+        dashArray: '6, 6'
+      }).addTo(analysisLayerRef.current);
+    }
+
+    points.forEach((point, idx) => {
+      if (enableVertexEditing) {
+        const vertexMarker = L.marker(point, {
+          draggable: true,
+          icon: L.divIcon({
+            className: 'custom-div-icon',
+            html: `<div class="w-3 h-3 bg-blue-600 rounded-full border-2 border-white shadow"></div>`,
+            iconSize: [12, 12],
+            iconAnchor: [6, 6]
+          })
+        }).addTo(analysisLayerRef.current);
+
+        vertexMarker.on('dragend', (event: L.DragEndEvent) => {
+          const dragged = event.target as L.Marker;
+          const latLng = dragged.getLatLng();
+
+          setDrawnRegionPoints(prev => prev.map((p, pIdx) => (
+            pIdx === idx ? [latLng.lat, latLng.lng] as [number, number] : p
+          )));
+
+          setRegionAnalysis(null);
+        });
+      } else {
+        L.circleMarker(point, {
+          radius: 5,
+          color: '#2563eb',
+          fillColor: idx === points.length - 1 ? '#1d4ed8' : '#3b82f6',
+          fillOpacity: 0.95,
+          weight: 2
+        }).addTo(analysisLayerRef.current);
+      }
+    });
+  };
+
+  const clearManualRegion = () => {
+    setDrawnRegionPoints([]);
+    setRegionAnalysis(null);
+    if (analysisLayerRef.current) {
+      analysisLayerRef.current.clearLayers();
+    }
+  };
+
+  const centerFromPolygon = (polygon: RegionPolygon): [number, number] => {
+    if (!polygon.length) return MOCK_LOCATIONS.center;
+    const sum = polygon.reduce(
+      (acc, point) => [acc[0] + point[0], acc[1] + point[1]],
+      [0, 0] as [number, number],
+    );
+    return [sum[0] / polygon.length, sum[1] / polygon.length];
+  };
+
+  const analyzeManualRegion = async () => {
+    const map = mapInstanceRef.current;
+    if (!map || drawnRegionPoints.length < 3 || !analysisLayerRef.current) return;
+
+    const center = centerFromPolygon(drawnRegionPoints);
+
+    drawManualRegion(drawnRegionPoints, true);
+
+    try {
+      setIsAnalyzing(true);
+      setSelectedProject(false);
+
+      map.flyToBounds(L.latLngBounds(drawnRegionPoints as any), { padding: [24, 24], duration: 1.2 });
+
+      const regionMetrics = await analyzeRegionData(center[0], center[1], drawnRegionPoints);
+      const recommendations = [
+        { title: regionMetrics.stats.trees < 10 ? 'Increase Tree Canopy' : 'Preserve Existing Canopy', impact: 'High', icon: 'forest', desc: regionMetrics.stats.trees < 10 ? 'Low local tree density detected. Plant native roadside and median trees.' : 'Protect mature trees and fill small canopy gaps to maintain cooling.' },
+        { title: regionMetrics.stats.solar < 4 ? 'Boost Rooftop Solar' : 'Expand Solar Storage', impact: 'Medium', icon: 'wb_sunny', desc: regionMetrics.stats.solar < 4 ? 'Few solar installations found. Prioritize rooftops with strong sunlight exposure.' : 'Good solar presence. Add storage and connect public facilities for better resilience.' },
+        { title: regionMetrics.stats.ev < 2 ? 'Add EV Access Points' : 'Improve EV Coverage', impact: 'Medium', icon: 'ev_station', desc: regionMetrics.stats.ev < 2 ? 'EV infrastructure is sparse. Add public chargers near high-footfall roads.' : 'EV network exists. Improve distribution to reduce local charging deserts.' },
+        { title: regionMetrics.stats.population > 75000 ? 'High Population Pressure' : 'Balanced Population Load', impact: regionMetrics.stats.population > 75000 ? 'High' : 'Medium', icon: 'groups', desc: regionMetrics.stats.population > 0 ? `Estimated ward population around this region is ${regionMetrics.stats.population.toLocaleString('en-IN')}. Prioritize dense-corridor cooling and pedestrian-first mobility.` : 'Population data not directly mapped to this locality. Use ward layer insights for planning.' }
+      ];
+
+      const selectedRegionData = {
+        coordinates: center,
+        polygon: drawnRegionPoints,
+        name: regionMetrics.name,
+        heatScore: regionMetrics.heatScore,
+        greenScore: regionMetrics.greenScore,
+        stats: regionMetrics.stats,
+        recommendations,
+        corridorSuggestion: null as any
+      };
+
+      setRegionAnalysis(selectedRegionData);
+
+      if (layers.find(l => l.id === 'corridor')?.active) {
+        const activeLayers = layers.filter(l => l.active).map(l => l.name);
+        const corridorSuggestion = await analyzeRegionForGreenCorridor(
+          center[0],
+          center[1],
+          activeLayers,
+          selectedRegionData,
+          drawnRegionPoints,
+        );
+
+        if (corridorSuggestion.success && corridorSuggestion.corridorPath.length > 0) {
+          L.polyline(corridorSuggestion.corridorPath, {
+            color: '#11d432',
+            weight: 6,
+            dashArray: '10, 10',
+            opacity: 0.85
+          }).addTo(analysisLayerRef.current);
+
+          L.polyline(corridorSuggestion.corridorPath, {
+            color: '#11d432',
+            weight: 20,
+            opacity: 0.2,
+            lineCap: 'round'
+          }).addTo(analysisLayerRef.current);
+
+          corridorSuggestion.corridorPath.forEach((point, idx) => {
+            if (idx === 0 || idx === corridorSuggestion.corridorPath.length - 1) {
+              L.circleMarker(point, {
+                radius: 6,
+                color: '#11d432',
+                fillColor: '#11d432',
+                fillOpacity: 0.85,
+                weight: 2
+              }).addTo(analysisLayerRef.current);
+            }
+          });
+
+          setRegionAnalysis((prev: any) => ({
+            ...prev,
+            corridorSuggestion: {
+              type: corridorSuggestion.corridorType,
+              reasoning: corridorSuggestion.reasoning,
+              features: corridorSuggestion.features
+            }
+          }));
+        }
+      }
+    } catch (error) {
+      console.error('Error analyzing manual region:', error);
+    } finally {
+      setIsAnalyzing(false);
+    }
+  };
 
   const toggleLayer = (id: string) => {
+    if (id === 'hotspot' || id === 'aqi') {
+      setLayers(prev => {
+        const clicked = prev.find(l => l.id === id);
+        const nextState = clicked ? !clicked.active : true;
+        return prev.map(l => {
+          if (l.id === 'hotspot' || l.id === 'aqi') {
+            return { ...l, active: nextState };
+          }
+          return l;
+        });
+      });
+      return;
+    }
     setLayers(prev => prev.map(l => l.id === id ? { ...l, active: !l.active } : l));
+  };
+
+  const ensureLayerActive = (id: string) => {
+    setLayers(prev => prev.map(l => l.id === id ? { ...l, active: true } : l));
+  };
+
+  const renderCityCorridors = (corridors: Array<{ id: string; path: [number, number][]; corridorType: string; priority: string; reasoning: string; zones: string[] }>) => {
+    const map = mapInstanceRef.current;
+    const corridorLayer = layerGroupsRef.current.corridor;
+    if (!map || !corridorLayer) return;
+
+    corridorLayer.clearLayers();
+
+    const bounds: L.LatLngExpression[] = [];
+
+    corridors.forEach((corridor) => {
+      const color = corridor.priority === 'High' ? '#16a34a' : corridor.priority === 'Medium' ? '#22c55e' : '#4ade80';
+
+      L.polyline(corridor.path, {
+        color,
+        weight: 6,
+        dashArray: '10, 10',
+        opacity: 0.9,
+      })
+        .bindPopup(
+          `<div class="text-sm"><strong>${corridor.corridorType}</strong><br/>Priority: ${corridor.priority}<br/>Zones: ${corridor.zones.join(', ')}<br/><span class="text-xs">${corridor.reasoning}</span></div>`,
+        )
+        .addTo(corridorLayer);
+
+      L.polyline(corridor.path, {
+        color,
+        weight: 16,
+        opacity: 0.15,
+        lineCap: 'round',
+      }).addTo(corridorLayer);
+
+      const start = corridor.path[0];
+      const end = corridor.path[corridor.path.length - 1];
+
+      L.circleMarker(start, {
+        radius: 5,
+        color,
+        fillColor: color,
+        fillOpacity: 0.9,
+        weight: 2,
+      }).addTo(corridorLayer);
+
+      L.circleMarker(end, {
+        radius: 5,
+        color,
+        fillColor: color,
+        fillOpacity: 0.9,
+        weight: 2,
+      }).addTo(corridorLayer);
+
+      corridor.path.forEach((point) => bounds.push(point));
+    });
+
+    if (bounds.length > 0) {
+      map.flyToBounds(bounds as any, { padding: [40, 40], duration: 1.4 });
+    }
+  };
+
+  const handleSuggestCityCorridors = async () => {
+    if (isGeneratingCityCorridors) return;
+    setIsGeneratingCityCorridors(true);
+    setCityCorridorSummary('');
+
+    try {
+      const result = await suggestCityGreenCorridors();
+
+      if (!result.success) {
+        setCityCorridorSummary(result.error || 'Unable to generate city-wide corridors right now.');
+        return;
+      }
+
+      renderCityCorridors(result.corridors);
+      ensureLayerActive('corridor');
+      setCityCorridorCount(result.corridors.length);
+      setCityCorridorSummary(result.citySummary);
+      setSelectedProject(false);
+      setRegionAnalysis(null);
+    } catch (error) {
+      setCityCorridorSummary(error instanceof Error ? error.message : 'Unexpected error while generating city corridors.');
+    } finally {
+      setIsGeneratingCityCorridors(false);
+    }
   };
 
   // Initialize Map
@@ -91,6 +375,7 @@ const MapExplorer: React.FC = () => {
             solar: L.layerGroup().addTo(map),
             hotspot: L.layerGroup().addTo(map),
             aqi: L.layerGroup().addTo(map),
+          population: L.layerGroup().addTo(map),
             corridor: L.layerGroup().addTo(map),
             shade: L.layerGroup().addTo(map),
             project: L.layerGroup().addTo(map)
@@ -99,9 +384,6 @@ const MapExplorer: React.FC = () => {
         // Initialize Analysis Layer
         analysisLayerRef.current = L.layerGroup().addTo(map);
         
-        // Initialize Street View Layer
-        streetViewLayerRef.current = L.layerGroup().addTo(map);
-
         // EV charging stations icon
         const evIcon = L.divIcon({
           className: 'custom-div-icon',
@@ -211,42 +493,10 @@ const MapExplorer: React.FC = () => {
           })
           .catch(err => console.error('Error loading solar panels GeoJSON:', err));
 
-        [
-            [28.6110, 77.2050], [28.6180, 77.2150]
-        ].forEach((loc: any) => {
-            L.circle(loc, {
-            radius: 300,
-            color: 'transparent',
-            fillColor: '#ef4444',
-            fillOpacity: 0.2
-            }).addTo(layerGroupsRef.current.hotspot);
-        });
-
         // AQI Layer - Initialize empty, will be populated when toggled
         layerGroupsRef.current.aqi = L.layerGroup();
 
-        // Green Corridor
-        const corridorLine = L.polyline(MOCK_LOCATIONS.corridor_path, {
-            color: '#11d432',
-            weight: 6,
-            dashArray: '10, 10',
-            opacity: 0.8
-        }).addTo(layerGroupsRef.current.corridor);
-
-        // Click on line to open details
-        corridorLine.on('click', () => {
-             setSelectedProject(true);
-             setRegionAnalysis(null); // Close region drawer if open
-             map.flyTo(MOCK_LOCATIONS.project, 15, { animate: true });
-        });
-
-        // Halo for corridor
-        L.polyline(MOCK_LOCATIONS.corridor_path, {
-            color: '#11d432',
-            weight: 20,
-            opacity: 0.2,
-            lineCap: 'round'
-        }).addTo(layerGroupsRef.current.corridor);
+        // Green corridors will be generated on demand for the full city dataset.
 
         // Project Pin
         const projectIcon = L.divIcon({
@@ -284,123 +534,14 @@ const MapExplorer: React.FC = () => {
       const map = mapInstanceRef.current;
       if (!map) return;
 
-      const handleMapClick = async (e: L.LeafletMouseEvent) => {
-          if (isAnalysisMode && analysisLayerRef.current) {
-              // Clear previous
-              analysisLayerRef.current.clearLayers();
-
-              const { lat, lng } = e.latlng;
-
-              // Draw selection box/polygon
-              const bounds = [
-                 [lat + 0.004, lng - 0.004],
-                 [lat + 0.004, lng + 0.004],
-                 [lat - 0.004, lng + 0.004],
-                 [lat - 0.004, lng - 0.004]
-              ];
-
-              L.polygon(bounds as any, {
-                  color: '#2563eb',
-                  weight: 2,
-                  fillColor: '#3b82f6',
-                  fillOpacity: 0.15,
-                  dashArray: '6, 6'
-              }).addTo(analysisLayerRef.current);
-
-              L.marker([lat, lng], {
-                  icon: L.divIcon({
-                      className: 'custom-div-icon',
-                      html: `<div class="w-4 h-4 bg-blue-600 rounded-full border-2 border-white shadow-md animate-bounce"></div>`,
-                      iconSize: [16, 16]
-                  })
-              }).addTo(analysisLayerRef.current);
-
-              // Zoom to the selected region
-              map.flyTo([lat, lng], 16, { duration: 1.5 });
-
-              // Generate mock regional data first
-              const mockRegionData = {
-                  coordinates: [lat, lng],
-                  name: `Sector ${Math.floor(Math.random() * 20) + 1}`,
-                  heatScore: Math.floor(Math.random() * 30) + 60,
-                  greenScore: Math.floor(Math.random() * 40) + 20,
-                  stats: {
-                    trees: Math.floor(Math.random() * 200) + 50,
-                    ev: Math.floor(Math.random() * 12),
-                    solar: Math.floor(Math.random() * 50) + 10,
-                    area: (Math.random() * 2 + 0.5).toFixed(1)
-                  },
-                  recommendations: [
-                     { title: "Increase Tree Canopy", impact: "High", icon: "forest", desc: "Plant 200+ native shade trees to reduce surface temps by 3°C." },
-                     { title: "Cool Roof Retrofit", impact: "Medium", icon: "roofing", desc: "Apply reflective coating to industrial roofs in this sector." },
-                     { title: "Permeable Pavements", impact: "Medium", icon: "water_drop", desc: "Replace 15% of asphalt with permeable materials." }
-                  ],
-                  corridorSuggestion: null as any
-              };
-
-              setRegionAnalysis(mockRegionData);
-              setSelectedProject(false);
-
-              // Generate AI green corridor if corridor layer is active
-              if (layers.find(l => l.id === 'corridor')?.active) {
-                  setIsAnalyzing(true);
-                  
-                  try {
-                      const activeLayers = layers.filter(l => l.active).map(l => l.name);
-                      const corridorSuggestion = await analyzeRegionForGreenCorridor(
-                          lat,
-                          lng,
-                          activeLayers,
-                          mockRegionData
-                      );
-
-                      if (corridorSuggestion.success && corridorSuggestion.corridorPath.length > 0) {
-                          // Draw AI-suggested corridor
-                          const suggestedCorridor = L.polyline(corridorSuggestion.corridorPath, {
-                              color: '#11d432',
-                              weight: 6,
-                              dashArray: '10, 10',
-                              opacity: 0.8
-                          }).addTo(analysisLayerRef.current);
-
-                          // Add halo
-                          L.polyline(corridorSuggestion.corridorPath, {
-                              color: '#11d432',
-                              weight: 20,
-                              opacity: 0.2,
-                              lineCap: 'round'
-                          }).addTo(analysisLayerRef.current);
-
-                          // Add corridor markers at key points
-                          corridorSuggestion.corridorPath.forEach((point, idx) => {
-                              if (idx === 0 || idx === corridorSuggestion.corridorPath.length - 1) {
-                                  L.circleMarker(point, {
-                                      radius: 6,
-                                      color: '#11d432',
-                                      fillColor: '#11d432',
-                                      fillOpacity: 0.8,
-                                      weight: 2
-                                  }).addTo(analysisLayerRef.current);
-                              }
-                          });
-
-                          // Update region analysis with corridor info
-                          setRegionAnalysis((prev: any) => ({
-                              ...prev,
-                              corridorSuggestion: {
-                                  type: corridorSuggestion.corridorType,
-                                  reasoning: corridorSuggestion.reasoning,
-                                  features: corridorSuggestion.features
-                              }
-                          }));
-                      }
-                  } catch (error) {
-                      console.error('Error generating AI corridor:', error);
-                  } finally {
-                      setIsAnalyzing(false);
-                  }
-              }
-          }
+      const handleMapClick = (e: L.LeafletMouseEvent) => {
+        if (!isAnalysisMode) return;
+        const { lat, lng } = e.latlng;
+        const nextPoints = [...drawnRegionPoints, [lat, lng] as [number, number]];
+        setDrawnRegionPoints(nextPoints);
+        setRegionAnalysis(null);
+        setSelectedProject(false);
+          drawManualRegion(nextPoints, true);
       };
 
       map.on('click', handleMapClick);
@@ -410,10 +551,22 @@ const MapExplorer: React.FC = () => {
           mapContainerRef.current.style.cursor = isAnalysisMode ? 'crosshair' : 'grab';
       }
 
+      if (isAnalysisMode) {
+      map.doubleClickZoom.disable();
+      } else {
+      map.doubleClickZoom.enable();
+      }
+
       return () => {
           map.off('click', handleMapClick);
+        map.doubleClickZoom.enable();
       }
-  }, [isAnalysisMode, layers]);
+    }, [isAnalysisMode, drawnRegionPoints]);
+
+    useEffect(() => {
+      if (!isAnalysisMode) return;
+      drawManualRegion(drawnRegionPoints, true);
+    }, [drawnRegionPoints, isAnalysisMode]);
 
   // Update Layers Visibility
   useEffect(() => {
@@ -442,6 +595,19 @@ const MapExplorer: React.FC = () => {
         } else {
           if (mapInstanceRef.current!.hasLayer(heatMapLayerRef.current)) {
             mapInstanceRef.current!.removeLayer(heatMapLayerRef.current);
+          }
+        }
+      }
+
+      // Handle heat map layer for Population
+      if (layer.id === 'population' && populationHeatLayerRef.current) {
+        if (layer.active) {
+          if (!mapInstanceRef.current!.hasLayer(populationHeatLayerRef.current)) {
+            mapInstanceRef.current!.addLayer(populationHeatLayerRef.current);
+          }
+        } else {
+          if (mapInstanceRef.current!.hasLayer(populationHeatLayerRef.current)) {
+            mapInstanceRef.current!.removeLayer(populationHeatLayerRef.current);
           }
         }
       }
@@ -487,19 +653,21 @@ const MapExplorer: React.FC = () => {
         // Add main point with high intensity
         heatData.push([station.latitude, station.longitude, intensity]);
         
-        // Add many surrounding points for very large coverage area
+        // Add deterministic surrounding points for large coverage area
         for (let i = 0; i < 50; i++) {
           const angle = (i / 50) * 2 * Math.PI;
-          const distance = Math.random() * 0.03; // Larger spread
+          const distance = ((i % 10) + 1) / 10 * 0.03;
           const lat = station.latitude + Math.cos(angle) * distance;
           const lng = station.longitude + Math.sin(angle) * distance;
           heatData.push([lat, lng, intensity * (1 - distance / 0.03)]);
         }
-        
-        // Add additional random points for smoother blending
+
+        // Add deterministic lattice points for smoother blending
         for (let i = 0; i < 30; i++) {
-          const lat = station.latitude + (Math.random() - 0.5) * 0.04;
-          const lng = station.longitude + (Math.random() - 0.5) * 0.04;
+          const angle = (i / 30) * 2 * Math.PI;
+          const offset = ((i % 6) - 2.5) * 0.006;
+          const lat = station.latitude + Math.cos(angle * 3) * 0.014 + offset;
+          const lng = station.longitude + Math.sin(angle * 2) * 0.014 - offset;
           heatData.push([lat, lng, intensity * 0.7]);
         }
         
@@ -556,64 +724,110 @@ const MapExplorer: React.FC = () => {
     loadAQIData();
   }, [layers]);
 
-  // Update Street View Locations based on active layers
+  // Load Population insights and ward-wise map overlays when population layer is toggled
   useEffect(() => {
-    if (!streetViewLayerRef.current) return;
+    const populationLayer = layers.find(l => l.id === 'population');
+    if (!mapInstanceRef.current || !layerGroupsRef.current.population) return;
 
-    // Clear existing markers
-    streetViewLayerRef.current.clearLayers();
+    const loadPopulationInsights = async () => {
+      setIsPopulationLoading(Boolean(populationLayer?.active));
 
-    // Get active layer IDs
-    const activeLayers = layers.filter(l => l.active).map(l => l.id);
-    
-    // Get locations based on active layers
-    const locations = getStreetViewLocationsByLayers(activeLayers);
+      // Clear previous population markers/heat every toggle pass.
+      layerGroupsRef.current.population.clearLayers();
+      if (populationHeatLayerRef.current && mapInstanceRef.current!.hasLayer(populationHeatLayerRef.current)) {
+        mapInstanceRef.current!.removeLayer(populationHeatLayerRef.current);
+      }
 
-    // Add blue circular overlays for each location
-    locations.forEach(location => {
-      // Create a blue circle overlay
-      const circle = L.circle(location.coords, {
-        radius: 150,
-        color: '#3b82f6',
-        fillColor: '#3b82f6',
-        fillOpacity: 0.3,
-        weight: 2,
-        className: 'street-view-location cursor-pointer'
-      });
+      if (!populationLayer?.active) {
+        setIsPopulationLoading(false);
+        return;
+      }
 
-      // Create a center icon
-      const icon = L.divIcon({
-        className: 'custom-div-icon',
-        html: `<div class="flex items-center justify-center w-10 h-10 bg-blue-500 text-white rounded-full border-3 border-white shadow-lg cursor-pointer hover:scale-110 transition-transform">
-                <span class="material-symbols-outlined text-xl">visibility</span>
-              </div>`,
-        iconSize: [40, 40],
-        iconAnchor: [20, 20]
-      });
+      try {
+        const [overview, wardMapData] = await Promise.all([
+          getPopulationOverview(),
+          getPopulationWardMapData(),
+        ]);
+        setPopulationOverview(overview);
 
-      const marker = L.marker(location.coords, { icon });
+        if (!wardMapData.features.length) return;
 
-      // Add click handlers
-      const handleClick = () => {
-        setSelectedStreetView(location);
-        setSelectedProject(false);
-        setRegionAnalysis(null);
-      };
+        const minDensity = wardMapData.minDensity;
+        const maxDensity = Math.max(minDensity + 1, wardMapData.maxDensity);
+        const densityDelta = Math.max(1, maxDensity - minDensity);
 
-      circle.on('click', handleClick);
-      marker.on('click', handleClick);
+        const heatData: [number, number, number][] = [];
 
-      // Add tooltip
-      marker.bindTooltip(location.name, {
-        direction: 'top',
-        offset: [0, -10],
-        className: 'custom-tooltip'
-      });
+        wardMapData.features.forEach((feature: PopulationWardMapFeature) => {
+          const normalizedDensity = (feature.densityPerKm2 - minDensity) / densityDelta;
+          const color = getPopulationDensityColor(normalizedDensity);
 
-      circle.addTo(streetViewLayerRef.current!);
-      marker.addTo(streetViewLayerRef.current!);
-    });
-  }, [layers]);
+          const wardFeatureGeojson = {
+            type: 'Feature',
+            properties: {
+              Ward_Name: feature.wardName,
+              Ward_No: feature.wardNo,
+              totalPopulation: feature.totalPopulation,
+              densityPerKm2: feature.densityPerKm2,
+            },
+            geometry: feature.geometry,
+          } as any;
+
+          L.geoJSON(wardFeatureGeojson, {
+            style: {
+              color: '#9f1239',
+              weight: 1,
+              fillColor: color,
+              fillOpacity: 0.45,
+              interactive: !isAnalysisMode,
+            },
+          })
+            .bindPopup(
+              `<div class="text-sm"><strong>${feature.wardName}</strong><br/>Ward No: ${feature.wardNo}<br/>Population: ${feature.totalPopulation.toLocaleString('en-IN')}<br/>Density: ${Math.round(feature.densityPerKm2).toLocaleString('en-IN')} / km²</div>`,
+            )
+            .addTo(layerGroupsRef.current.population);
+
+          if (feature.centroid) {
+            heatData.push([
+              feature.centroid[0],
+              feature.centroid[1],
+              0.2 + Math.max(0, Math.min(1, normalizedDensity)) * 0.8,
+            ]);
+          }
+        });
+
+        populationHeatLayerRef.current = (L as any).heatLayer(heatData, {
+          radius: 44,
+          blur: 32,
+          maxZoom: 13,
+          minOpacity: 0.32,
+          max: 1.0,
+          gradient: {
+            0.0: '#fde68a',
+            0.4: '#f472b6',
+            0.7: '#db2777',
+            1.0: '#9d174d',
+          },
+        });
+
+        if (layers.find(l => l.id === 'population')?.active) {
+          mapInstanceRef.current!.addLayer(populationHeatLayerRef.current);
+        }
+
+        const [minLat, minLng, maxLat, maxLng] = wardMapData.delhiBounds;
+        if (Number.isFinite(minLat) && Number.isFinite(minLng) && Number.isFinite(maxLat) && Number.isFinite(maxLng)) {
+          mapInstanceRef.current!.fitBounds([[minLat, minLng], [maxLat, maxLng]], { padding: [24, 24], duration: 1.0 });
+        }
+      } catch (error) {
+        console.error('Error loading population data:', error);
+        setPopulationOverview(null);
+      } finally {
+        setIsPopulationLoading(false);
+      }
+    };
+
+    loadPopulationInsights();
+  }, [layers, isAnalysisMode]);
 
   return (
     <div className="flex flex-col h-screen w-full overflow-hidden bg-slate-200 font-display">
@@ -625,7 +839,7 @@ const MapExplorer: React.FC = () => {
         {/* Analyze Mode Overlay Hint */}
         {isAnalysisMode && !regionAnalysis && (
             <div className="absolute top-8 left-1/2 -translate-x-1/2 z-[450] bg-blue-600 text-white px-6 py-2 rounded-full shadow-lg font-bold animate-bounce">
-                Click anywhere on the map to analyze region
+            Click points to draw a region and drag points to reshape, then analyze
             </div>
         )}
 
@@ -686,10 +900,14 @@ const MapExplorer: React.FC = () => {
             <button
                 className={`pointer-events-auto group relative flex items-center justify-center overflow-hidden rounded-full h-12 px-6 shadow-xl transition-all duration-300 hover:scale-105 active:scale-95 ${isAnalysisMode ? 'bg-blue-600 text-white hover:bg-blue-700' : 'bg-white text-slate-900 hover:bg-slate-50'}`}
                 onClick={() => {
-                    setIsAnalysisMode(!isAnalysisMode);
-                    if(!isAnalysisMode) {
+                    const nextMode = !isAnalysisMode;
+                    setIsAnalysisMode(nextMode);
+                    if(nextMode) {
                         setRegionAnalysis(null);
                         setSelectedProject(false);
+                        clearManualRegion();
+                    } else {
+                        clearManualRegion();
                     }
                 }}
             >
@@ -697,18 +915,47 @@ const MapExplorer: React.FC = () => {
                 <span className="text-sm font-bold tracking-wide">{isAnalysisMode ? 'Exit Analysis Mode' : 'Analyze Region'}</span>
             </button>
 
+            {isAnalysisMode && (
+              <>
+                <button
+                  className={`pointer-events-auto group relative flex items-center justify-center overflow-hidden rounded-full h-11 px-5 shadow-lg transition-all duration-300 ${drawnRegionPoints.length >= 3 && !isAnalyzing ? 'bg-blue-500 text-white hover:bg-blue-600 hover:scale-105 active:scale-95' : 'bg-slate-200 text-slate-500 cursor-not-allowed'}`}
+                  onClick={analyzeManualRegion}
+                  disabled={drawnRegionPoints.length < 3 || isAnalyzing}
+                >
+                  <span className="material-symbols-outlined mr-2 text-[18px]">analytics</span>
+                  <span className="text-xs font-bold tracking-wide">
+                    {isAnalyzing ? 'Analyzing Region...' : `Analyze Selected Region (${drawnRegionPoints.length} points)`}
+                  </span>
+                </button>
+
+                <button
+                  className="pointer-events-auto group relative flex items-center justify-center overflow-hidden rounded-full h-10 px-5 bg-white text-slate-700 border border-slate-200 shadow transition-all duration-300 hover:bg-slate-50"
+                  onClick={clearManualRegion}
+                >
+                  <span className="material-symbols-outlined mr-2 text-[18px]">ink_eraser</span>
+                  <span className="text-xs font-bold tracking-wide">Clear Region Selection</span>
+                </button>
+              </>
+            )}
+
             <button
             className="pointer-events-auto group relative flex items-center justify-center overflow-hidden rounded-full h-12 px-6 bg-primary hover:bg-green-500 text-slate-900 shadow-xl transition-all duration-300 hover:scale-105 active:scale-95"
-            onClick={() => {
-                toggleLayer('corridor');
-                if (!layers.find(l=>l.id==='corridor')?.active) {
-                    mapInstanceRef.current?.flyTo(MOCK_LOCATIONS.project, 14, { duration: 1.5 });
-                }
-            }}
+            onClick={handleSuggestCityCorridors}
             >
-                <span className="material-symbols-outlined mr-2 text-[20px] animate-pulse">auto_awesome</span>
-                <span className="text-sm font-bold tracking-wide">Suggest Green Corridors</span>
+                <span className={`material-symbols-outlined mr-2 text-[20px] ${isGeneratingCityCorridors ? 'animate-spin' : 'animate-pulse'}`}>{isGeneratingCityCorridors ? 'progress_activity' : 'auto_awesome'}</span>
+                <span className="text-sm font-bold tracking-wide">
+                  {isGeneratingCityCorridors ? 'Generating City Corridors...' : 'Suggest Green Corridors'}
+                </span>
             </button>
+
+            {(cityCorridorSummary || cityCorridorCount > 0) && (
+              <div className="pointer-events-auto max-w-sm bg-white/90 backdrop-blur-md rounded-xl shadow-lg border border-slate-200 p-3 text-xs text-slate-700">
+                {cityCorridorCount > 0 && (
+                  <div className="font-bold text-primary mb-1">{cityCorridorCount} Corridors Suggested</div>
+                )}
+                {cityCorridorSummary && <div>{cityCorridorSummary}</div>}
+              </div>
+            )}
 
             <div className="pointer-events-auto flex flex-col bg-white/90 backdrop-blur-md rounded-lg shadow-lg border border-slate-200 overflow-hidden mt-4">
                 <button className="flex w-10 h-10 items-center justify-center hover:bg-slate-100 border-b border-slate-100 text-slate-700" onClick={() => mapInstanceRef.current?.zoomIn()}><span className="material-symbols-outlined">add</span></button>
@@ -739,6 +986,52 @@ const MapExplorer: React.FC = () => {
                 </div>
             </div>
         </div>
+
+        {/* Population Panel */}
+        {layers.find(l => l.id === 'population')?.active && (
+          <div className="absolute right-6 bottom-44 z-[420] pointer-events-auto bg-white/95 backdrop-blur-md rounded-xl shadow-lg border border-slate-200 p-4 w-80 max-h-[44vh] overflow-y-auto">
+            <div className="flex items-center justify-between mb-3">
+              <h3 className="text-xs font-bold uppercase tracking-wider text-slate-600">Delhi Population 2022</h3>
+              <span className="material-symbols-outlined text-pink-500 text-[18px]">groups</span>
+            </div>
+
+            {isPopulationLoading && (
+              <div className="text-xs text-slate-500 flex items-center gap-2">
+                <span className="animate-spin rounded-full h-4 w-4 border-2 border-pink-500 border-t-transparent"></span>
+                Loading population dataset...
+              </div>
+            )}
+
+            {!isPopulationLoading && populationOverview && (
+              <>
+                <div className="grid grid-cols-2 gap-2 mb-3">
+                  <div className="bg-pink-50 border border-pink-100 rounded-lg p-2">
+                    <div className="text-[10px] text-pink-700 uppercase font-bold">Total Population</div>
+                    <div className="text-sm font-extrabold text-slate-800">{populationOverview.totalPopulation.toLocaleString('en-IN')}</div>
+                  </div>
+                  <div className="bg-fuchsia-50 border border-fuchsia-100 rounded-lg p-2">
+                    <div className="text-[10px] text-fuchsia-700 uppercase font-bold">Total Wards</div>
+                    <div className="text-sm font-extrabold text-slate-800">{populationOverview.wardsCount}</div>
+                  </div>
+                </div>
+
+                <div className="text-[11px] text-slate-500 mb-2">Top wards by population ({populationOverview.wardsCount} wards in dataset):</div>
+                <div className="space-y-1.5">
+                  {populationOverview.topWards.slice(0, 8).map((ward) => (
+                    <div key={ward.wardNo} className="flex items-center justify-between bg-slate-50 border border-slate-100 rounded-md px-2 py-1.5">
+                      <div className="text-xs font-semibold text-slate-700 truncate pr-2">#{ward.wardNo} {ward.ward}</div>
+                      <div className="text-xs font-bold text-pink-700">{ward.totalPopulation.toLocaleString('en-IN')}</div>
+                    </div>
+                  ))}
+                </div>
+              </>
+            )}
+
+            {!isPopulationLoading && !populationOverview && (
+              <div className="text-xs text-slate-500">Unable to load population dataset.</div>
+            )}
+          </div>
+        )}
 
         {/* 1. PROJECT DETAILS / STREET VIEW CARD */}
         <div
@@ -927,7 +1220,7 @@ const MapExplorer: React.FC = () => {
                         <h3 className="text-sm font-bold text-slate-900 mb-3 flex items-center gap-2">
                             <span className="material-symbols-outlined text-gray-500">inventory_2</span> Region Assets
                         </h3>
-                        <div className="grid grid-cols-4 gap-2 mb-6 border-b border-gray-200 pb-6">
+                        <div className="grid grid-cols-5 gap-2 mb-6 border-b border-gray-200 pb-6">
                             <div className="flex flex-col items-center p-2 bg-white rounded-lg border border-gray-100 shadow-sm">
                                 <span className="material-symbols-outlined text-green-600 mb-1">forest</span>
                                 <span className="text-lg font-bold text-slate-800">{regionAnalysis.stats.trees}</span>
@@ -942,6 +1235,11 @@ const MapExplorer: React.FC = () => {
                                 <span className="material-symbols-outlined text-yellow-600 mb-1">solar_power</span>
                                 <span className="text-lg font-bold text-slate-800">{regionAnalysis.stats.solar}</span>
                                 <span className="text-[10px] text-gray-400 uppercase">Solar</span>
+                            </div>
+                            <div className="flex flex-col items-center p-2 bg-white rounded-lg border border-gray-100 shadow-sm">
+                              <span className="material-symbols-outlined text-pink-600 mb-1">groups</span>
+                              <span className="text-sm font-bold text-slate-800">{(regionAnalysis.stats.population || 0).toLocaleString('en-IN')}</span>
+                              <span className="text-[10px] text-gray-400 uppercase">Population</span>
                             </div>
                             <div className="flex flex-col items-center p-2 bg-white rounded-lg border border-gray-100 shadow-sm">
                                 <span className="material-symbols-outlined text-purple-600 mb-1">square_foot</span>

@@ -22,10 +22,34 @@ const StreetTool: React.FC = () => {
     gardens: false
   });
 
+  // Plant counts for each type
+  const [plantCounts, setPlantCounts] = useState({
+    trees: 50,
+    shade: 0,
+    greenBelt: 100,
+    cycleLane: 0,
+    vegetation: 0,
+    gardens: 0
+  });
+
   const [density, setDensity] = useState(75);
+
+  // Cost per unit in rupees for each plantation type
+  const costPerUnit = {
+    trees: 4500,        // ₹4,500 per tree (planting + labor + soil prep + maintenance)
+    shade: 800,         // ₹800 per structure unit
+    greenBelt: 500,     // ₹500 per sq meter
+    cycleLane: 150,     // ₹150 per meter (painting and marking)
+    vegetation: 400,    // ₹400 per plant cluster
+    gardens: 600        // ₹600 per vertical garden unit
+  };
 
   const handleToggle = (key: string) => {
     setToggles(prev => ({ ...prev, [key]: !(prev as any)[key] }));
+  };
+
+  const handlePlantCountChange = (key: string, count: number) => {
+    setPlantCounts(prev => ({ ...prev, [key]: Math.max(0, count) }));
   };
 
   const getDensityLabel = (val: number) => {
@@ -35,32 +59,49 @@ const StreetTool: React.FC = () => {
   };
 
   const calculateImpactMetrics = () => {
-    const multiplier = density / 100;
+    const densityMultiplier = density / 100;
 
+    // Calculate total plants and their individual contributions
     let aqi = 2; // base improvement
-    if (toggles.trees) aqi += 18 * multiplier;
-    if (toggles.vegetation) aqi += 8 * multiplier;
-    if (toggles.greenBelt) aqi += 12 * multiplier;
-    if (toggles.gardens) aqi += 5 * multiplier;
+    if (toggles.trees && plantCounts.trees > 0) 
+      aqi += (plantCounts.trees / 100) * 18 * densityMultiplier;
+    if (toggles.vegetation && plantCounts.vegetation > 0) 
+      aqi += (plantCounts.vegetation / 100) * 8 * densityMultiplier;
+    if (toggles.greenBelt && plantCounts.greenBelt > 0) 
+      aqi += (plantCounts.greenBelt / 100) * 12 * densityMultiplier;
+    if (toggles.gardens && plantCounts.gardens > 0) 
+      aqi += (plantCounts.gardens / 100) * 5 * densityMultiplier;
 
     let temp = 0.5; // base reduction
-    if (toggles.trees) temp += 3.5 * multiplier;
-    if (toggles.shade) temp += 4.5 * multiplier;
-    if (toggles.greenBelt) temp += 1.5 * multiplier;
-    if (toggles.vegetation) temp += 1.0 * multiplier;
+    if (toggles.trees && plantCounts.trees > 0) 
+      temp += (plantCounts.trees / 100) * 3.5 * densityMultiplier;
+    if (toggles.shade && plantCounts.shade > 0) 
+      temp += (plantCounts.shade / 100) * 4.5 * densityMultiplier;
+    if (toggles.greenBelt && plantCounts.greenBelt > 0) 
+      temp += (plantCounts.greenBelt / 100) * 1.5 * densityMultiplier;
+    if (toggles.vegetation && plantCounts.vegetation > 0) 
+      temp += (plantCounts.vegetation / 100) * 1.0 * densityMultiplier;
 
     let biodiversity = 3.2; // base score
-    if (toggles.trees) biodiversity += 2.2 * multiplier;
-    if (toggles.vegetation) biodiversity += 1.3 * multiplier;
-    if (toggles.greenBelt) biodiversity += 2.8 * multiplier;
-    if (toggles.gardens) biodiversity += 1.5 * multiplier;
+    if (toggles.trees && plantCounts.trees > 0) 
+      biodiversity += (plantCounts.trees / 100) * 2.2 * densityMultiplier;
+    if (toggles.vegetation && plantCounts.vegetation > 0) 
+      biodiversity += (plantCounts.vegetation / 100) * 1.3 * densityMultiplier;
+    if (toggles.greenBelt && plantCounts.greenBelt > 0) 
+      biodiversity += (plantCounts.greenBelt / 100) * 2.8 * densityMultiplier;
+    if (toggles.gardens && plantCounts.gardens > 0) 
+      biodiversity += (plantCounts.gardens / 100) * 1.5 * densityMultiplier;
     biodiversity = Math.min(biodiversity, 10);
 
     let walkabilityScore = 1;
-    if (toggles.cycleLane) walkabilityScore += 2;
-    if (toggles.shade) walkabilityScore += 1;
-    if (toggles.trees) walkabilityScore += 1;
-    if (toggles.greenBelt) walkabilityScore += 0.5;
+    if (toggles.cycleLane && plantCounts.cycleLane > 0) 
+      walkabilityScore += (plantCounts.cycleLane / 50) * 2; // lower threshold for cyclelane
+    if (toggles.shade && plantCounts.shade > 0) 
+      walkabilityScore += (plantCounts.shade / 100) * 1;
+    if (toggles.trees && plantCounts.trees > 0) 
+      walkabilityScore += (plantCounts.trees / 100) * 1;
+    if (toggles.greenBelt && plantCounts.greenBelt > 0) 
+      walkabilityScore += (plantCounts.greenBelt / 150) * 0.5;
 
     const walkabilityLevels = ["Low", "Moderate", "Good", "High", "Exceptional"];
     const walkability = walkabilityLevels[Math.min(Math.floor(walkabilityScore), walkabilityLevels.length - 1)];
@@ -74,6 +115,23 @@ const StreetTool: React.FC = () => {
   };
 
   const metrics = calculateImpactMetrics();
+
+  const calculateCosts = () => {
+    const costBreakdown = {
+      trees: toggles.trees ? plantCounts.trees * costPerUnit.trees : 0,
+      shade: toggles.shade ? plantCounts.shade * costPerUnit.shade : 0,
+      greenBelt: toggles.greenBelt ? plantCounts.greenBelt * costPerUnit.greenBelt : 0,
+      cycleLane: toggles.cycleLane ? plantCounts.cycleLane * costPerUnit.cycleLane : 0,
+      vegetation: toggles.vegetation ? plantCounts.vegetation * costPerUnit.vegetation : 0,
+      gardens: toggles.gardens ? plantCounts.gardens * costPerUnit.gardens : 0
+    };
+
+    const totalCost = Object.values(costBreakdown).reduce((sum, cost) => sum + cost, 0);
+
+    return { costBreakdown, totalCost };
+  };
+
+  const { costBreakdown, totalCost } = calculateCosts();
 
   const buildPrompt = (): string => {
     const interventions: string[] = [];
@@ -244,12 +302,12 @@ const StreetTool: React.FC = () => {
               </div>
 
               <div className="flex flex-col gap-3">
-                <Toggle label="Add Trees" icon="park" checked={toggles.trees} onChange={() => handleToggle('trees')} />
-                <Toggle label="Shade Canopy" icon="umbrella" checked={toggles.shade} onChange={() => handleToggle('shade')} />
-                <Toggle label="Green Belt" icon="forest" checked={toggles.greenBelt} onChange={() => handleToggle('greenBelt')} />
-                <Toggle label="Cycle Lane" icon="directions_bike" checked={toggles.cycleLane} onChange={() => handleToggle('cycleLane')} />
-                <Toggle label="Vegetation" icon="grass" checked={toggles.vegetation} onChange={() => handleToggle('vegetation')} />
-                <Toggle label="Vertical Gardens" icon="potted_plant" checked={toggles.gardens} onChange={() => handleToggle('gardens')} />
+                <InterventionToggle label="Add Trees" icon="park" checked={toggles.trees} onChange={() => handleToggle('trees')} count={plantCounts.trees} onCountChange={(c) => handlePlantCountChange('trees', c)} />
+                <InterventionToggle label="Shade Canopy" icon="umbrella" checked={toggles.shade} onChange={() => handleToggle('shade')} count={plantCounts.shade} onCountChange={(c) => handlePlantCountChange('shade', c)} />
+                <InterventionToggle label="Green Belt" icon="forest" checked={toggles.greenBelt} onChange={() => handleToggle('greenBelt')} count={plantCounts.greenBelt} onCountChange={(c) => handlePlantCountChange('greenBelt', c)} />
+                <InterventionToggle label="Cycle Lane" icon="directions_bike" checked={toggles.cycleLane} onChange={() => handleToggle('cycleLane')} count={plantCounts.cycleLane} onCountChange={(c) => handlePlantCountChange('cycleLane', c)} />
+                <InterventionToggle label="Vegetation" icon="grass" checked={toggles.vegetation} onChange={() => handleToggle('vegetation')} count={plantCounts.vegetation} onCountChange={(c) => handlePlantCountChange('vegetation', c)} />
+                <InterventionToggle label="Vertical Gardens" icon="potted_plant" checked={toggles.gardens} onChange={() => handleToggle('gardens')} count={plantCounts.gardens} onCountChange={(c) => handlePlantCountChange('gardens', c)} />
               </div>
 
               <div className="pt-4 border-t border-[#e7f3e9] dark:border-[#2a4d31]">
@@ -268,6 +326,50 @@ const StreetTool: React.FC = () => {
                 <div className="flex justify-between text-xs text-gray-400 dark:text-text-muted mt-1">
                   <span>Sparse</span>
                   <span>Dense</span>
+                </div>
+              </div>
+
+              {/* Cost Breakdown Section */}
+              <div className="pt-4 border-t border-[#e7f3e9] dark:border-[#2a4d31]">
+                <div className="flex items-center justify-between mb-4">
+                  <h3 className="font-bold text-sm text-text-main flex items-center gap-2">
+                    <span className="material-symbols-outlined text-green-600 dark:text-green-400 text-lg">payments</span>
+                    Implementation Cost
+                  </h3>
+                </div>
+                
+                <div className="space-y-2 mb-4 bg-background-light dark:bg-background-dark rounded-lg p-3">
+                  {costBreakdown.trees > 0 && (
+                    <CostItem label="Trees" count={plantCounts.trees} unitCost={costPerUnit.trees} totalCost={costBreakdown.trees} />
+                  )}
+                  {costBreakdown.shade > 0 && (
+                    <CostItem label="Shade Canopy" count={plantCounts.shade} unitCost={costPerUnit.shade} totalCost={costBreakdown.shade} />
+                  )}
+                  {costBreakdown.greenBelt > 0 && (
+                    <CostItem label="Green Belt" count={plantCounts.greenBelt} unitCost={costPerUnit.greenBelt} totalCost={costBreakdown.greenBelt} />
+                  )}
+                  {costBreakdown.cycleLane > 0 && (
+                    <CostItem label="Cycle Lane" count={plantCounts.cycleLane} unitCost={costPerUnit.cycleLane} totalCost={costBreakdown.cycleLane} />
+                  )}
+                  {costBreakdown.vegetation > 0 && (
+                    <CostItem label="Vegetation" count={plantCounts.vegetation} unitCost={costPerUnit.vegetation} totalCost={costBreakdown.vegetation} />
+                  )}
+                  {costBreakdown.gardens > 0 && (
+                    <CostItem label="Vertical Gardens" count={plantCounts.gardens} unitCost={costPerUnit.gardens} totalCost={costBreakdown.gardens} />
+                  )}
+                  {totalCost === 0 && (
+                    <p className="text-xs text-gray-500 dark:text-text-muted italic">Add interventions to see costs</p>
+                  )}
+                </div>
+
+                <div className="bg-green-50 dark:bg-green-900/20 border border-green-200 dark:border-green-800 rounded-lg p-3">
+                  <div className="flex items-center justify-between">
+                    <span className="font-bold text-sm text-text-main">Total Cost:</span>
+                    <span className="text-lg font-bold text-green-600 dark:text-green-400">
+                      ₹{totalCost.toLocaleString('en-IN')}
+                    </span>
+                  </div>
+                  <p className="text-xs text-gray-600 dark:text-text-muted mt-1">Estimated implementation budget</p>
                 </div>
               </div>
 
@@ -308,6 +410,36 @@ const StreetTool: React.FC = () => {
   );
 };
 
+const InterventionToggle = ({ label, icon, checked, onChange, count, onCountChange }: any) => (
+  <div className="flex flex-col gap-2">
+    <label className="flex items-center justify-between p-3 rounded-lg hover:bg-background-light dark:hover:bg-background-dark transition-colors cursor-pointer group select-none">
+      <div className="flex items-center gap-3">
+        <span className="material-symbols-outlined text-gray-500 dark:text-text-muted group-hover:text-primary transition-colors">{icon}</span>
+        <span className="font-medium text-text-main">{label}</span>
+      </div>
+      <div className="relative inline-flex items-center cursor-pointer">
+        <input type="checkbox" className="sr-only peer" checked={checked} onChange={onChange} />
+        <div className="w-11 h-6 bg-gray-200 dark:bg-gray-700 peer-focus:outline-none rounded-full peer peer-checked:after:translate-x-full peer-checked:after:border-white after:content-[''] after:absolute after:top-[2px] after:start-[2px] after:bg-white after:border-gray-300 dark:after:border-gray-700 after:border after:rounded-full after:h-5 after:w-5 after:transition-all peer-checked:bg-primary"></div>
+      </div>
+    </label>
+    {checked && (
+      <div className="ml-8 flex items-center gap-2">
+        <label className="text-xs font-medium text-gray-600 dark:text-text-muted">Count:</label>
+        <input
+          type="number"
+          min="0"
+          max="500"
+          value={count}
+          onChange={(e) => onCountChange(parseInt(e.target.value) || 0)}
+          className="w-20 px-2 py-1 text-xs border border-gray-300 dark:border-gray-600 rounded bg-white dark:bg-surface-dark text-text-main focus:outline-none focus:ring-1 focus:ring-primary"
+          placeholder="0"
+        />
+        <span className="text-xs text-gray-500 dark:text-text-muted">units</span>
+      </div>
+    )}
+  </div>
+);
+
 const Toggle = ({ label, icon, checked, onChange }: any) => (
   <label className="flex items-center justify-between p-3 rounded-lg hover:bg-background-light dark:hover:bg-background-dark transition-colors cursor-pointer group select-none">
     <div className="flex items-center gap-3">
@@ -331,6 +463,23 @@ const MetricBox = ({ icon, label, value, sub, subColor, iconColor }: any) => (
       <span className="text-2xl font-bold text-text-main transition-all duration-300">{value}</span>
       <span className={`text-xs font-bold px-1.5 py-0.5 rounded ${subColor} dark:bg-opacity-30`}>{sub}</span>
     </div>
+  </div>
+);
+
+const CostItem = ({ label, count, unitCost, totalCost }: any) => (
+  <div className="flex items-center justify-between py-2 px-2 hover:bg-white dark:hover:bg-surface-dark rounded transition-colors">
+    <div className="flex items-center gap-3 flex-1">
+      <div className="w-1 h-1 rounded-full bg-green-500"></div>
+      <div className="flex-1">
+        <p className="text-xs font-medium text-text-main">{label}</p>
+        <p className="text-xs text-gray-500 dark:text-text-muted">
+          {count} × ₹{unitCost.toLocaleString('en-IN')}
+        </p>
+      </div>
+    </div>
+    <span className="text-sm font-bold text-text-main whitespace-nowrap ml-2">
+      ₹{totalCost.toLocaleString('en-IN')}
+    </span>
   </div>
 );
 
